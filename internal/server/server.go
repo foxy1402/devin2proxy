@@ -31,8 +31,16 @@ type Config struct {
 	APIKey string
 	// DefaultModel is used when a request names a model we do not recognise.
 	DefaultModel string
-	// Models is the advertised model list.
+	// Models is the advertised model list from configuration. It is the stable
+	// floor: whatever it names is always advertised and always accepted, even if
+	// the catalogue read fails.
 	Models []string
+	// Catalogue, when set, supplies the backend's live model list. Its non-gated
+	// uids are added to the advertised list and are forwarded on request, so a
+	// model the provider promotes to free is served without a config change or a
+	// release. Nil leaves the static list as the whole answer, which is what a test
+	// that is not exercising the catalogue wants — no fetch, no upstream call.
+	Catalogue *ModelCatalogue
 	// AllowOrigins is the value for Access-Control-Allow-Origin.
 	AllowOrigins string
 	// RequestTimeout bounds a single completion.
@@ -439,15 +447,38 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if !methodIsGetOrHead(w, r) {
 		return
 	}
+	// The catalogue is worth waiting on for a short while: this call is what a
+	// client reads to decide which model to send, so answering from a cold cache
+	// would tell it the promoted model does not exist. The wait is bounded and the
+	// static list is served regardless if it expires.
+	if s.cfg.Catalogue != nil {
+		s.cfg.Catalogue.Refresh(r.Context())
+	}
+
 	now := time.Now().Unix()
 	list := openai.ModelList{Object: "list"}
-	for _, id := range s.cfg.Models {
+	seen := make(map[string]bool)
+	add := func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
 		list.Data = append(list.Data, openai.Model{
 			ID:      id,
 			Object:  "model",
 			Created: now,
 			OwnedBy: "devin",
 		})
+	}
+	// Configuration first, so an alias the operator chose keeps its place, then
+	// whatever the account's plan actually allows.
+	for _, id := range s.cfg.Models {
+		add(id)
+	}
+	if s.cfg.Catalogue != nil {
+		for _, uid := range s.cfg.Catalogue.unGatedUIDs() {
+			add(uid)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(list)
@@ -496,28 +527,28 @@ func warnEmptyAnswer(model, endpoint string) {
 		endpoint, model)
 }
 
-// backendModelUIDs are the model identifiers the Devin backend accepts in
-// chat_model_uid. Everything else a client asks for is an alias, and an
-// unknown uid comes back from the backend as an opaque failed_precondition
-// rather than a clear "no such model".
+// backendModelUIDs are the identifiers this proxy knows without asking the
+// backend. They are the floor, not the ceiling: the live catalogue is consulted for
+// anything else (see models.go), which is how a model the provider promotes to free
+// on this plan is served. The map exists so resolution, startup validation and the
+// dashboard still work when the catalogue cannot be read at all.
 var backendModelUIDs = map[string]bool{
 	"swe-1-6-slow": true,
 	"swe-1-6-fast": true,
 }
 
-// IsBackendModelUID reports whether name is one of the identifiers the backend
-// accepts as chat_model_uid. The advertised model list may contain anything —
-// aliases are resolved — but the configured default is sent to the backend
-// verbatim, so a typo in it is a refusal on every request rather than a
-// startup problem, unless main checks it up front.
+// IsBackendModelUID reports whether name is one of the identifiers known without a
+// catalogue read. It is deliberately not the whole accepted set — a ModelCatalogue
+// is — but it is what startup validation falls back to when the catalogue is
+// unreachable, so a typo in the configured default is still caught.
 func IsBackendModelUID(name string) bool {
 	return backendModelUIDs[name]
 }
 
 // ForwardedModelUIDs lists those identifiers, sorted, for anything outside this
-// package that has to explain the same routing: the dashboard's Models panel shows
-// each of them with what the catalogue says about it, which is how
-// "swe-1-6-fast is refused on this plan" becomes visible before a client hits it.
+// package that has to explain the routing without a catalogue in hand. The live
+// forwarded set is larger; the dashboard appends the catalogue's ungated models to
+// this list itself, since it already has the catalogue.
 func ForwardedModelUIDs() []string {
 	out := make([]string, 0, len(backendModelUIDs))
 	for uid := range backendModelUIDs {
@@ -542,13 +573,28 @@ func (s *Server) handleUnsupported(name string) http.HandlerFunc {
 // resolveModel maps a requested model name onto a backend model uid. Aliases
 // and unknown names fall back to the default rather than failing, because
 // clients routinely send whatever model string they were configured with.
-func (s *Server) resolveModel(requested string) (uid string, known bool) {
+//
+// The catalogue is consulted before the fallback so a model the provider has
+// unlocked on this account — a promotion, a plan upgrade — is forwarded instead of
+// being silently rewritten to the default while the client believes its choice is
+// in effect. A catalogue entry the plan gates is not forwarded: the backend would
+// refuse it, and the default is a better answer than an opaque failure.
+func (s *Server) resolveModel(ctx context.Context, requested string) (uid string, known bool) {
 	name := strings.TrimSpace(requested)
 	if name == "" {
 		return s.cfg.DefaultModel, true
 	}
 	if backendModelUIDs[name] {
 		return name, true
+	}
+	// A cold catalogue is waited on briefly, because without it every promoted
+	// model is invisible; a stale one is refreshed behind this request.
+	s.cfg.Catalogue.refreshIfStale(ctx)
+	if s.cfg.Catalogue != nil {
+		if uid, gated, ok := s.cfg.Catalogue.lookup(name); ok && !gated {
+			// An alias is forwarded as the uid it names; the backend only accepts uids.
+			return uid, true
+		}
 	}
 	for _, m := range s.cfg.Models {
 		if strings.EqualFold(m, name) {
@@ -580,7 +626,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model, known := s.resolveModel(req.Model)
+	model, known := s.resolveModel(r.Context(), req.Model)
 	if !known {
 		// Not fatal: fall back, but say so because a silent substitution is
 		// otherwise invisible.
@@ -1020,7 +1066,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model, known := s.resolveModel(chat.Model)
+	model, known := s.resolveModel(r.Context(), chat.Model)
 	if !known {
 		s.noteModelFallback(chat.Model, model)
 	}

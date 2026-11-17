@@ -136,6 +136,13 @@ type servedModel struct {
 
 // servedModels maps this proxy's identifiers onto the catalogue: the advertised
 // names, the default, and the uids the server forwards when asked for by name.
+//
+// The forwarded set is not only the static pair in Forwarded: the server also
+// forwards every catalogue model this account's plan does not gate, so a model the
+// provider promoted to free is served by name the moment the catalogue lists it.
+// Those are appended here so the panel shows the same way the request is actually
+// routed — otherwise the page would say "swe-2-flash-medium is available" while
+// omitting that naming it works.
 func (d *Dashboard) servedModels(catalogue []devin.ModelConfig) []servedModel {
 	var out []servedModel
 	seen := map[string]bool{}
@@ -163,6 +170,19 @@ func (d *Dashboard) servedModels(catalogue []devin.ModelConfig) []servedModel {
 			Forwarded:   true,
 			InCatalogue: hasModel(catalogue, uid),
 		})
+		seen[uid] = true
+	}
+	for _, m := range catalogue {
+		if m.PlanGated || m.UID == "" || seen[m.UID] {
+			continue
+		}
+		out = append(out, servedModel{
+			ID:          m.UID,
+			UID:         m.UID,
+			Forwarded:   true,
+			InCatalogue: true,
+		})
+		seen[m.UID] = true
 	}
 	return out
 }

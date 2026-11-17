@@ -212,7 +212,7 @@ firewall is what actually decides who reaches the port.
 |--------|------|-------|
 | `POST` | `/v1/chat/completions` | streaming (SSE) and non-streaming; tools, multi-turn, `stop` |
 | `POST` | `/v1/completions` | streaming and non-streaming; **fill-in-the-middle via `suffix`**, `stop`, `echo` |
-| `GET`  | `/v1/models` | advertised ids |
+| `GET`  | `/v1/models` | configured ids merged with the live catalogue's ungated models |
 | `POST` | `/v1/embeddings` | `501` — the backend has no embeddings capability |
 | `GET`  | `/healthz` | no auth; `status`, credential/pool state, `accounts_available`, `proxies_available` |
 | `GET`  | `/dashboard/` | operator panel, under its own password |
@@ -255,11 +255,20 @@ const client = new OpenAI({ baseURL: "http://<your-ip>:8788/v1", apiKey: "sk-dev
 
 | id | behaviour |
 |----|-----------|
-| `swe-1-6-slow` | the default, and the only uid a free-tier account serves |
+| `swe-1-6-slow` | the default, and the uid a free-tier account serves |
 | `swe-1.6`, `swe` | aliases resolving to it |
 | `swe-1-6-fast` | a real backend uid; the proxy forwards it, the backend refuses it below a paid plan |
 
-An unrecognised model name falls back to the default and logs the
+The advertised list is **live**, not from `config.json`. `GET /v1/models` merges
+the configured ids with every model the account's plan does not gate, read from
+the backend's own catalogue (`GetCliModelConfigs`, cached ten minutes, no quota
+cost). Devin promotes models to free for weeks at a time; a promoted model appears
+in `/v1/models` and is forwarded by name without any change to the proxy, and its
+disappearance from the list when the promotion ends is equally automatic. A model
+the plan *does* gate is never advertised and never forwarded — naming it falls
+back to the default, because the backend would refuse it.
+
+An unrecognised model name also falls back to the default and logs the
 substitution, so a client hardcoded to `gpt-4` simply works. The backend
 declares a 200k context window and 128k max output for `swe-1-6-slow`.
 

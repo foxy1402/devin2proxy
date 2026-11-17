@@ -2169,3 +2169,92 @@ func TestTheCLIOutputIsStrippedOfTerminalControlSequences(t *testing.T) {
 		}
 	}
 }
+
+// A model the provider promotes to free is not in this proxy's configuration, but
+// the server forwards it because the catalogue lists it ungated. The panel has to
+// agree: a page that says "swe-2-flash-medium is available" while omitting that
+// naming it works is the same mismatch as the /v1/models bug, one surface over.
+func TestModelsPanelShowsAPromotedModelAsServed(t *testing.T) {
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/proto")
+		w.Write(encodePromotedCatalogue())
+	}))
+	defer stub.Close()
+
+	store, err := OpenStore(filepath.Join(t.TempDir(), "dashboard.json"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	if err := store.SetPasswordText("correct-horse-battery"); err != nil {
+		t.Fatalf("SetPasswordText: %v", err)
+	}
+	d := New(Options{
+		Pool:      devin.NewPool([]string{"devin-session-token$aaaaaa"}, stub.URL),
+		Store:     store,
+		Events:    eventlog.New(64),
+		Client:    devin.NewClient(devin.Options{}),
+		Forwarded: []string{"swe-1-6-slow"},
+		Info:      Info{Model: "swe-1-6-slow", Models: []string{"swe-1-6-slow", "swe-1.6"}},
+	})
+	cookie := sessionCookieFrom(t, post(t, d, "/dashboard/api/login", map[string]string{"password": "correct-horse-battery"}))
+
+	var body struct {
+		Served []struct {
+			ID        string `json:"id"`
+			UID       string `json:"uid"`
+			Forwarded bool   `json:"forwarded"`
+		} `json:"served"`
+		Available []struct {
+			UID string `json:"uid"`
+		} `json:"available"`
+	}
+	rec := get(t, d, "/dashboard/api/models", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d (%s)", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	var found bool
+	for _, s := range body.Served {
+		if s.ID == "swe-2-flash-medium" {
+			found = true
+			if s.UID != "swe-2-flash-medium" || !s.Forwarded {
+				t.Errorf("the promoted model is served but not marked forwarded: %+v", s)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("the promoted model is served by the proxy but missing from the panel: %+v", body.Served)
+	}
+	var available bool
+	for _, a := range body.Available {
+		if a.UID == "swe-2-flash-medium" {
+			available = true
+		}
+	}
+	if !available {
+		t.Errorf("the promoted model is missing from the available list: %+v", body.Available)
+	}
+}
+
+// encodePromotedCatalogue is a three-model catalogue: the configured default, a
+// model promoted to ungated, and one the plan still gates.
+func encodePromotedCatalogue() []byte {
+	w := pb.NewWriter()
+	w.Message(1, func(m *pb.Writer) {
+		m.String(1, "SWE-1.6 Slow")
+		m.String(22, "swe-1-6-slow")
+	})
+	w.Message(1, func(m *pb.Writer) {
+		m.String(1, "SWE-2 Flash Medium")
+		m.String(22, "swe-2-flash-medium")
+	})
+	w.Message(1, func(m *pb.Writer) {
+		m.String(1, "SWE-2 Pro")
+		m.String(22, "swe-2-pro")
+		m.Message(33, func(gate *pb.Writer) { gate.Varint(1, 1) })
+	})
+	return w.Bytes()
+}

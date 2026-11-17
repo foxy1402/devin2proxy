@@ -293,7 +293,21 @@ func main() {
 	// chat_model_uid as typed, and the backend answers it with an opaque
 	// failed_precondition on every single request. A typo here is a start-up
 	// error, the same as a typo in a proxy URL.
-	if !server.IsBackendModelUID(cfg.Model) {
+	//
+	// The set of uids the backend accepts is not fixed: the provider unlocks models
+	// on a plan for weeks at a time, which is why the model list is read live. The
+	// catalogue is therefore asked once here, both to validate the default and to
+	// have the list ready before the first client asks for it. A failed read is not
+	// fatal — the configured list is served and the fetch is retried later — but
+	// then the static set is the only thing there is to check against.
+	catalogue := server.NewModelCatalogue(func(ctx context.Context) ([]devin.ModelConfig, error) {
+		creds, err := resolveCatalogueCredentials(pool)
+		if err != nil {
+			return nil, err
+		}
+		return client.FetchModelCatalogue(ctx, creds)
+	})
+	if !validateDefaultModel(cfg.Model, catalogue) {
 		log.Fatalf("config: model %q is not a backend model; the backend accepts %s",
 			cfg.Model, strings.Join(server.ForwardedModelUIDs(), ", "))
 	}
@@ -302,6 +316,7 @@ func main() {
 		APIKey:           cfg.APIKey,
 		DefaultModel:     cfg.Model,
 		Models:           cfg.Models,
+		Catalogue:        catalogue,
 		AllowOrigins:     cfg.AllowOrigins,
 		RequestTimeout:   time.Duration(cfg.RequestTimeoutS) * time.Second,
 		MinMaxTokens:     cfg.MinMaxTokens,
@@ -909,6 +924,44 @@ func buildDashboard(o dashboardOptions) (http.Handler, error) {
 			QuotaCooldown: o.cfg.QuotaCooldown == nil || *o.cfg.QuotaCooldown,
 		},
 	}), nil
+}
+
+// resolveCatalogueCredentials picks the account a catalogue read is made as: the
+// first account the pool lists, else the CLI's own stored credential. It reads the
+// pool without advancing its rotation, so a startup metadata call does not change
+// which account serves the first real request.
+func resolveCatalogueCredentials(pool *devin.Pool) (*devin.Credentials, error) {
+	if pool != nil {
+		for i := 0; i < pool.Len(); i++ {
+			if c := pool.CredentialAt(i); c != nil {
+				return c, nil
+			}
+		}
+	}
+	return devin.LoadCredentials()
+}
+
+// validateDefaultModel reports whether the configured default is one the backend
+// accepts. The catalogue answers that when it can be read, which is the only way a
+// model the provider has unlocked on this plan is recognised; the static set is
+// consulted when the catalogue could not be read at all.
+func validateDefaultModel(model string, catalogue *server.ModelCatalogue) bool {
+	catalogue.Refresh(context.Background())
+	if catalogue.Loaded() {
+		if catalogue.Allows(model) || server.IsBackendModelUID(model) {
+			return true
+		}
+		return false
+	}
+	if server.IsBackendModelUID(model) {
+		return true
+	}
+	// The catalogue could not be read, so nothing here can tell a promoted model
+	// from a typo. Refusing to start on a metadata failure would be worse than
+	// starting with a model the backend may reject, so this goes through with a
+	// warning.
+	log.Printf("config: could not read the model catalogue to check model %q; assuming it is valid", model)
+	return true
 }
 
 // defaultEchoURL is fetched through a route when the operator tests it, to report

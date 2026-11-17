@@ -489,13 +489,23 @@ does this — and a fragment carrying an `id` opens a new call.
 
 ### The valid model uid
 
-Only `swe-1-6-slow` works on a free-tier account. `swe-1-6-fast` is **refused**
+On a free-tier account, `swe-1-6-slow` works and `swe-1-6-fast` is **refused**
 with the same opaque `failed_precondition`/"third-party model provider" message,
 even though the CLI's own analytics report the model name as `swe-1-6-fast`.
 
-Consequence: model names must not be forwarded to the backend verbatim. The
-proxy resolves every requested name to a known uid and only passes through the
-uids in `backendModelUIDs`.
+The set is **not** fixed. The provider promotes models to free for weeks at a
+time — `swe-2-flash-medium` was one — and `GetCliModelConfigs` reports a promoted
+model with its plan-gate block (field 33) absent, which is the signal to use. A
+proxy that only knew the two uids above advertised a stale model list and silently
+rewrote requests for the promoted model to the default, so the cache in
+`backendModelUIDs` is now only the floor used when the catalogue cannot be read at
+all.
+
+Consequence: model names must not be forwarded to the backend verbatim. The proxy
+resolves every requested name to a uid it has evidence for — the static floor, or
+an ungated catalogue entry — and falls back to the configured default otherwise. A
+catalogue entry carrying the plan gate is never forwarded, because the backend
+would refuse it.
 
 ### Reasonable-looking values the backend silently rejects
 
