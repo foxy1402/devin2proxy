@@ -13,8 +13,17 @@
 # absent, so the image runs correctly against a read-only root filesystem.
 
 # ------------------------------------------------------------------- build
-FROM golang:1.27-alpine AS build
+# --platform=$BUILDPLATFORM keeps the compiler on the runner's own
+# architecture: GOARCH below cross-compiles, so the expensive Go build never
+# runs under QEMU emulation and the arm64 variant of the image costs almost
+# nothing extra to produce.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 WORKDIR /src
+
+# TARGETARCH is set by buildx to each platform a multi-arch build produces
+# (arm64, amd64, ...). The amd64 default keeps plain `docker build` working
+# outside buildx, where the arg is not populated.
+ARG TARGETARCH=amd64
 
 # Copy the module graph first and download nothing: there are no dependencies,
 # so this layer is just the go.mod, and the source copy below invalidates the
@@ -23,10 +32,11 @@ COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
 
-# CGO off makes the binary static; -trimpath and -ldflags strip build paths and
-# the symbol table, which is all the information an attacker gets from a pulled
-# layer.
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
+# CGO off makes the binary static; GOARCH=$TARGETARCH builds it for whichever
+# platform buildx is producing, not the platform the compiler runs on;
+# -trimpath and -ldflags strip build paths and the symbol table, which is all
+# the information an attacker gets from a pulled layer.
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" \
     -o /out/devin2proxy ./cmd/devin2proxy
 
 # ------------------------------------------------------------------ runtime
