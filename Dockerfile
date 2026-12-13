@@ -13,17 +13,16 @@
 # absent, so the image runs correctly against a read-only root filesystem.
 
 # ------------------------------------------------------------------- build
-# --platform=$BUILDPLATFORM keeps the compiler on the runner's own
-# architecture: GOARCH below cross-compiles, so the expensive Go build never
-# runs under QEMU emulation and the arm64 variant of the image costs almost
-# nothing extra to produce.
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+# The build stage is deliberately NOT pinned with --platform=$BUILDPLATFORM.
+# That cross-compile pattern depends on the predeclared TARGETARCH/BUILDPLATFORM
+# build args, and those came back EMPTY on the buildx versions used here — the
+# ARG default then won and the "arm64" image shipped an amd64 binary, which
+# crash-looped on an aarch64 host with "exec format error". Without the pin each
+# target runs its own native golang image (arm64 runs under QEMU, as the runtime
+# stage below already does) and plain `go build` produces that platform's binary
+# with no platform argument to get wrong.
+FROM golang:1.27-alpine AS build
 WORKDIR /src
-
-# TARGETARCH is set by buildx to each platform a multi-arch build produces
-# (arm64, amd64, ...). The amd64 default keeps plain `docker build` working
-# outside buildx, where the arg is not populated.
-ARG TARGETARCH=amd64
 
 # Copy the module graph first and download nothing: there are no dependencies,
 # so this layer is just the go.mod, and the source copy below invalidates the
@@ -32,11 +31,11 @@ COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
 
-# CGO off makes the binary static; GOARCH=$TARGETARCH builds it for whichever
-# platform buildx is producing, not the platform the compiler runs on;
-# -trimpath and -ldflags strip build paths and the symbol table, which is all
-# the information an attacker gets from a pulled layer.
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" \
+# CGO off makes the binary static; the toolchain's own GOARCH is the target
+# platform (verified: arm64 under the emulated arm64 build stage); -trimpath and
+# -ldflags strip build paths and the symbol table, which is all the information
+# an attacker gets from a pulled layer.
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
     -o /out/devin2proxy ./cmd/devin2proxy
 
 # ------------------------------------------------------------------ runtime
